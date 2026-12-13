@@ -20,8 +20,10 @@ except ImportError:
 ECTOOL = shutil.which("ectool") or "/usr/local/bin/ectool"
 CROS_EC_DEV = "/dev/cros_ec"
 CROS_EC_DEV_IOCXCMD_V2 = (3 << 30) | (20 << 16) | (0xEC << 8) | 0  # 0xC014EC00
+EC_CMD_PWM_GET_KEYBOARD_BACKLIGHT = 0x0022
 EC_CMD_PWM_SET_DUTY = 0x0025
 EC_PWM_TYPE_KB_LIGHT = 1
+EC_KBLIGHT_GET_STRUCT = struct.Struct("<5IBB")
 EC_PWM_CMD_STRUCT = struct.Struct("<5IHBB")
 
 CONFIG_PATH = os.environ.get("KBLIGHT_CONFIG", "/etc/cros-kblight-bridge.conf")
@@ -161,6 +163,7 @@ class KbdBacklightBridge:
         self.lid_closed = False
         self.on_battery = False
         self.idle_off = False
+        self.native_ec = False
 
         self.current_duty = 0
         self.target_duty = 0
@@ -288,6 +291,76 @@ class KbdBacklightBridge:
             stderr = err_detail
         return "ectool", rc, stderr
 
+    def probe_native_ec(self):
+        """Check whether EC handles kblight natively via EC_CMD_PWM_GET_KEYBOARD_BACKLIGHT."""
+        native = False
+        percent = None
+        enabled = None
+        method = "ioctl"
+
+        try:
+            if self._ec_fd is None:
+                self._ec_fd = os.open(CROS_EC_DEV, os.O_RDWR)
+            buf = bytearray(
+                EC_KBLIGHT_GET_STRUCT.pack(
+                    0,
+                    EC_CMD_PWM_GET_KEYBOARD_BACKLIGHT,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                )
+            )
+            fcntl.ioctl(self._ec_fd, CROS_EC_DEV_IOCXCMD_V2, buf, True)
+            ec_result = struct.unpack_from("<I", buf, 16)[0]
+            percent, enabled = buf[20], buf[21]
+            native = ec_result == 0 and enabled == 1
+        except OSError:
+            self._close_ec()
+            method = "ectool"
+            try:
+                res = subprocess.run(
+                    [ECTOOL, "pwmgetkblight"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                out = res.stdout.strip()
+                if (
+                    res.returncode == 0
+                    and "percent" in out.lower()
+                    and "disabled" not in out.lower()
+                ):
+                    native = True
+                    enabled = 1
+                    m = re.search(r"(\d+)", out)
+                    if m:
+                        percent = int(m.group(1))
+                else:
+                    enabled = 0
+            except OSError:
+                pass
+
+        self.native_ec = native
+        if native:
+            print(
+                f"Mode: native (idle timer + smooth fade; EC kblight enabled={enabled} percent={percent} method={method})",
+                flush=True,
+            )
+        else:
+            print(
+                f"Mode: bridge (full UPower -> EC PWM bridge; EC kblight disabled/unavailable enabled={enabled} method={method})",
+                flush=True,
+            )
+        return native, percent, enabled, method
+
+    def _brightness_to_duty(self):
+        if self.max_brightness <= 0:
+            return 0
+        clamped = max(0, min(self.brightness, self.max_brightness))
+        return round(clamped * 65535 / self.max_brightness)
+
     def _cancel_fade(self):
         if self._fade_id is not None:
             GLib.source_remove(self._fade_id)
@@ -331,11 +404,7 @@ class KbdBacklightBridge:
 
     def apply(self, force=True, instant=False):
         off = self.lid_closed or self.idle_off or self.max_brightness <= 0
-        if off:
-            target = 0
-        else:
-            clamped = max(0, min(self.brightness, self.max_brightness))
-            target = round(clamped * 65535 / self.max_brightness)
+        target = 0 if off else self._brightness_to_duty()
 
         self._cancel_fade()
         self.target_duty = target
@@ -579,15 +648,28 @@ class KbdBacklightBridge:
         if self.brightness > 0:
             self._last_activity = time.monotonic()
             self.idle_off = False
-        self.apply(force=True, instant=False)
+        if self.native_ec and not self.lid_closed:
+            self._cancel_fade()
+            duty = self._brightness_to_duty()
+            self.current_duty = duty
+            self.target_duty = duty
+        else:
+            self.apply(force=True, instant=False)
         self._cancel_timer()
         self._arm_timer()
 
     def _on_resume(self):
+        was_idle = self.idle_off
         self.refresh_from_upower()
+        self.probe_native_ec()
         self._last_activity = time.monotonic()
         self.idle_off = False
-        self.apply(force=True, instant=False)
+        if self.native_ec and not self.lid_closed and not was_idle:
+            duty = self._brightness_to_duty()
+            self.current_duty = duty
+            self.target_duty = duty
+        else:
+            self.apply(force=True, instant=False)
         self._cancel_timer()
         self._arm_timer()
         return False
@@ -612,10 +694,16 @@ class KbdBacklightBridge:
             self.lid_closed = bool(_unwrap(changed["LidIsClosed"]))
             if self.lid_closed:
                 instant = True
+                need_apply = True
             else:
                 self._last_activity = time.monotonic()
-                self.idle_off = False
-            need_apply = True
+                if self.native_ec and not self.idle_off:
+                    duty = self._brightness_to_duty()
+                    self.current_duty = duty
+                    self.target_duty = duty
+                else:
+                    self.idle_off = False
+                    need_apply = True
 
         if "OnBattery" in changed:
             self.on_battery = bool(_unwrap(changed["OnBattery"]))
@@ -630,9 +718,15 @@ class KbdBacklightBridge:
 
     def _on_upower_ready(self):
         self.refresh_from_upower()
+        self.probe_native_ec()
         self._last_activity = time.monotonic()
-        self.idle_off = False
-        self.apply(force=True, instant=False)
+        if self.native_ec and not self.lid_closed and not self.idle_off:
+            duty = self._brightness_to_duty()
+            self.current_duty = duty
+            self.target_duty = duty
+        else:
+            self.idle_off = False
+            self.apply(force=True, instant=False)
         self._cancel_timer()
         self._arm_timer()
         return False
@@ -647,6 +741,8 @@ class KbdBacklightBridge:
     def _quit(self):
         self._cancel_fade()
         self._cancel_timer()
+        if self.idle_off and not self.lid_closed and self.brightness > 0:
+            self._write_ec_duty(self._brightness_to_duty())
         self._close_all_inputs()
         self._close_ec()
         self.loop.quit()
@@ -698,9 +794,15 @@ class KbdBacklightBridge:
 
         self.reload_config(initial=True)
         self.refresh_from_upower()
+        self.probe_native_ec()
         self._setup_monitors()
         self.rescan_inputs()
-        self.apply(force=True, instant=True)
+        if self.native_ec and not self.lid_closed:
+            duty = self._brightness_to_duty()
+            self.current_duty = duty
+            self.target_duty = duty
+        else:
+            self.apply(force=True, instant=True)
         self._arm_timer()
         self.loop.run()
 
