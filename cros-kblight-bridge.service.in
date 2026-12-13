@@ -1,0 +1,15 @@
+[Unit]
+Description=Bridge UPower keyboard backlight to ChromeOS EC PWM
+After=dbus.service systemd-logind.service upower.service
+Wants=upower.service
+ConditionPathExists=/dev/cros_ec
+
+[Service]
+Type=simple
+Environment=KBLIGHT_CONFIG=@CONFIG_PATH@
+ExecStart=/usr/local/bin/cros-kblight-bridge
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

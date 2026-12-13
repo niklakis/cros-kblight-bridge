@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Configure the keyboard backlight auto-off idle timer without root."""
+
+import os
+import sys
+
+CONFIG_PATH = os.environ.get("KBLIGHT_CONFIG") or os.path.expanduser(
+    "~/.config/kblight-timer.conf"
+)
+
+
+def _parse_bool(val, default):
+    low = val.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def load_config():
+    cfg = {
+        "timeout_seconds": 30,
+        "battery_only": False,
+        "wake_on_touchpad": True,
+        "smooth_fade": True,
+        "fade_ms": 350,
+    }
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.split("#", 1)[0].strip()
+                if not line or "=" not in line:
+                    continue
+                key, val = (part.strip() for part in line.split("=", 1))
+                if key == "timeout_seconds":
+                    try:
+                        cfg["timeout_seconds"] = max(0, int(float(val)))
+                    except ValueError:
+                        pass
+                elif key == "battery_only":
+                    cfg["battery_only"] = _parse_bool(val, cfg["battery_only"])
+                elif key == "wake_on_touchpad":
+                    cfg["wake_on_touchpad"] = _parse_bool(
+                        val, cfg["wake_on_touchpad"]
+                    )
+                elif key == "smooth_fade":
+                    cfg["smooth_fade"] = _parse_bool(val, cfg["smooth_fade"])
+                elif key == "fade_ms":
+                    try:
+                        cfg["fade_ms"] = max(50, min(5000, int(float(val))))
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    cfg_dir = os.path.dirname(os.path.abspath(CONFIG_PATH))
+    os.makedirs(cfg_dir, exist_ok=True)
+    tmp_path = f"{CONFIG_PATH}.tmp.{os.getpid()}"
+    content = (
+        "# Keyboard Backlight Auto-Off Timer Settings\n"
+        "# Changes take effect immediately when you save this file (no restart needed).\n\n"
+        "# Seconds of keyboard/touchpad inactivity before turning the backlight off (0 = disabled)\n"
+        f"timeout_seconds = {cfg['timeout_seconds']}\n\n"
+        "# true = only auto-off on battery (stays on while plugged in)\n"
+        "# false = auto-off on both battery and AC power\n"
+        f"battery_only = {'true' if cfg['battery_only'] else 'false'}\n\n"
+        "# true = wake backlight on both keyboard presses and touchpad touches\n"
+        "# false = wake backlight on keyboard presses only\n"
+        f"wake_on_touchpad = {'true' if cfg['wake_on_touchpad'] else 'false'}\n\n"
+        "# true = smoothly fade the backlight in and out\n"
+        "# false = switch on and off instantly\n"
+        f"smooth_fade = {'true' if cfg['smooth_fade'] else 'false'}\n\n"
+        "# Fade duration in milliseconds (only used when smooth_fade = true)\n"
+        f"fade_ms = {cfg['fade_ms']}\n"
+    )
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.replace(tmp_path, CONFIG_PATH)
+
+
+def print_status(cfg):
+    timeout_str = (
+        "disabled (0s)"
+        if cfg["timeout_seconds"] == 0
+        else f"{cfg['timeout_seconds']}s"
+    )
+    fade_str = (
+        f"on ({cfg['fade_ms']}ms)" if cfg["smooth_fade"] else "off (instant)"
+    )
+    print(f"timeout_seconds  : {timeout_str}")
+    print(
+        f"battery_only     : {'on (battery only)' if cfg['battery_only'] else 'off (AC + battery)'}"
+    )
+    print(
+        f"wake_on_touchpad : {'on' if cfg['wake_on_touchpad'] else 'off (keyboard only)'}"
+    )
+    print(f"smooth_fade      : {fade_str}")
+    print(f"config file      : {CONFIG_PATH}")
+
+
+def print_help():
+    print(
+        "Usage:\n"
+        "  kblight-timer                  Show current settings\n"
+        "  kblight-timer status           Show current settings\n"
+        "  kblight-timer <seconds>        Set inactivity timeout (e.g. 15, 30, 60)\n"
+        "  kblight-timer off              Disable auto-off timer (sets 0)\n"
+        "  kblight-timer battery on|off   Auto-off only on battery (on) or always (off)\n"
+        "  kblight-timer touchpad on|off  Wake on touchpad touches too (on/off)\n"
+        "  kblight-timer fade on|off      Toggle smooth fading (on/off)\n"
+        "  kblight-timer fade <ms>        Enable smooth fade and set duration (50..5000 ms)"
+    )
+
+
+def main():
+    args = sys.argv[1:]
+    cfg = load_config()
+
+    if not args or args == ["status"]:
+        print_status(cfg)
+        return 0
+
+    if args[0] in ("-h", "--help", "help"):
+        print_help()
+        return 0
+
+    if len(args) == 1:
+        if args[0].lower() == "off":
+            cfg["timeout_seconds"] = 0
+        else:
+            try:
+                sec = int(args[0])
+                if sec < 0:
+                    raise ValueError
+                cfg["timeout_seconds"] = sec
+            except ValueError:
+                print(f"Invalid argument: {args[0]}", file=sys.stderr)
+                print_help()
+                return 1
+    elif len(args) == 2 and args[0].lower() in ("battery", "touchpad", "fade"):
+        cmd = args[0].lower()
+        val = args[1].lower()
+        if cmd == "fade" and val not in ("on", "off", "true", "false"):
+            try:
+                ms = int(val)
+                cfg["smooth_fade"] = True
+                cfg["fade_ms"] = max(50, min(5000, ms))
+            except ValueError:
+                print(
+                    f"Expected on|off or milliseconds, got: {args[1]}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            if val not in ("on", "off", "true", "false"):
+                print(f"Expected on|off, got: {args[1]}", file=sys.stderr)
+                return 1
+            flag = val in ("on", "true")
+            if cmd == "battery":
+                cfg["battery_only"] = flag
+            elif cmd == "touchpad":
+                cfg["wake_on_touchpad"] = flag
+            else:
+                cfg["smooth_fade"] = flag
+    else:
+        print_help()
+        return 1
+
+    save_config(cfg)
+    print_status(cfg)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
