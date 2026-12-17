@@ -18,6 +18,7 @@ That firmware bug is now fixed in the `20261212` RC / `2612.0+` builds, so the P
 - **Desktop integration:** Listens to `org.freedesktop.UPower.KbdBacklight` (`BrightnessChanged`), `LidIsClosed`, `OnBattery`, and `systemd-logind` `PrepareForSleep`.
 - **Smooth perceptual fading:** ~60 fps gamma-corrected ramp (default `350 ms`, toggleable).
 - **Event-driven idle timer:** Passively watches keyboard (`evdev` `EV_KEY`) and touchpad activity (`0%` polling overhead), automatically handles `keyd` / input hotplugs.
+- **Tablet-mode shutoff:** Watches `EV_SW` (`SW_TABLET_MODE`) switches to turn the keyboard backlight off while folded into tablet mode and restore it when returning to laptop mode.
 - **Live-reloaded user config:** Edit `~/.config/kblight-timer.conf` or run `kblight-timer` without `sudo` or service restarts.
 
 ## Requirements

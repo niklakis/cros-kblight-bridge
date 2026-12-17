@@ -40,6 +40,9 @@ INPUT_EVENT_SIZE = INPUT_EVENT_STRUCT.size
 EV_KEY = 1
 EV_REL = 2
 EV_ABS = 3
+EV_SW = 5
+SW_TABLET_MODE = 1
+EVIOCGSW_8 = (2 << 30) | (8 << 16) | (ord("E") << 8) | 0x1B  # 0x8008451b
 
 KBD_NAMES = ("keyd virtual keyboard", "AT Translated Set 2 keyboard")
 EXCLUDE_KBD_SUBSTRINGS = (
@@ -116,7 +119,7 @@ def load_timer_config(path=CONFIG_PATH):
 
 
 def discover_input_devices():
-    """Return list of (event_path, dev_name, kind) for keyboards & touchpads."""
+    """Return list of (event_path, dev_name, kind) for kbd, touchpad, and tablet switch."""
     found = []
     try:
         with open("/proc/bus/input/devices", "r", encoding="utf-8") as fh:
@@ -127,16 +130,30 @@ def discover_input_devices():
     for block in blocks:
         name = None
         handlers = None
+        sw_bits = None
         for line in block.splitlines():
             if line.startswith("N: Name="):
                 name = line.split("=", 1)[1].strip().strip('"')
             elif line.startswith("H: Handlers="):
                 handlers = line.split("=", 1)[1]
+            elif line.startswith("B: SW="):
+                sw_bits = line.split("=", 1)[1].strip()
         if not name or not handlers:
             continue
 
+        is_tablet_switch = False
+        if sw_bits:
+            try:
+                is_tablet_switch = bool(
+                    int(sw_bits.split()[-1], 16) & (1 << SW_TABLET_MODE)
+                )
+            except ValueError:
+                pass
+
         kind = None
-        if any(k in name for k in KBD_NAMES):
+        if is_tablet_switch:
+            kind = "tablet_switch"
+        elif any(k in name for k in KBD_NAMES):
             kind = "kbd"
         elif "Touchpad" in name:
             kind = "touchpad"
@@ -161,9 +178,11 @@ class KbdBacklightBridge:
         self.brightness = 100
         self.max_brightness = 100
         self.lid_closed = False
+        self.tablet_mode = False
         self.on_battery = False
         self.idle_off = False
         self.native_ec = False
+        self._tablet_switches = {}
 
         self.current_duty = 0
         self.target_duty = 0
@@ -369,8 +388,8 @@ class KbdBacklightBridge:
     def _log_duty_change(self, duty, method, rc, stderr=""):
         msg = (
             f"brightness={self.brightness}/{self.max_brightness} "
-            f"lid_closed={self.lid_closed} idle_off={self.idle_off} "
-            f"-> duty={duty} method={method} rc={rc}"
+            f"lid_closed={self.lid_closed} tablet_mode={self.tablet_mode} "
+            f"idle_off={self.idle_off} -> duty={duty} method={method} rc={rc}"
         )
         if rc != 0 and stderr:
             msg += f" stderr={stderr}"
@@ -403,7 +422,12 @@ class KbdBacklightBridge:
         return True
 
     def apply(self, force=True, instant=False):
-        off = self.lid_closed or self.idle_off or self.max_brightness <= 0
+        off = (
+            self.lid_closed
+            or self.tablet_mode
+            or self.idle_off
+            or self.max_brightness <= 0
+        )
         target = 0 if off else self._brightness_to_duty()
 
         self._cancel_fade()
@@ -432,6 +456,7 @@ class KbdBacklightBridge:
             self.timeout_seconds > 0
             and (not self.battery_only or self.on_battery)
             and not self.lid_closed
+            and not self.tablet_mode
             and self.brightness > 0
         )
 
@@ -472,6 +497,8 @@ class KbdBacklightBridge:
         return False
 
     def _on_activity(self):
+        if self.lid_closed or self.tablet_mode:
+            return
         self._last_activity = time.monotonic()
         if self.idle_off:
             self.idle_off = False
@@ -501,6 +528,30 @@ class KbdBacklightBridge:
                 self.apply(force=True, instant=False)
             self._arm_timer()
 
+    def _read_tablet_switch_state(self, fd):
+        try:
+            buf = bytearray(8)
+            fcntl.ioctl(fd, EVIOCGSW_8, buf, True)
+            return bool(buf[0] & (1 << SW_TABLET_MODE))
+        except OSError:
+            return False
+
+    def _refresh_tablet_mode(self):
+        for fd in list(self._tablet_switches):
+            self._tablet_switches[fd] = self._read_tablet_switch_state(fd)
+        self.tablet_mode = any(self._tablet_switches.values())
+
+    def _on_tablet_mode_changed(self, enabled):
+        self.tablet_mode = enabled
+        if enabled:
+            self._cancel_timer()
+            self.apply(force=True, instant=False)
+        else:
+            self._last_activity = time.monotonic()
+            self.idle_off = False
+            self.apply(force=True, instant=False)
+            self._arm_timer()
+
     def _close_all_inputs(self):
         for fd, (watch_id, _path, _kind) in list(self._watches.items()):
             GLib.source_remove(watch_id)
@@ -509,6 +560,7 @@ class KbdBacklightBridge:
             except OSError:
                 pass
         self._watches.clear()
+        self._tablet_switches.clear()
 
     def _schedule_rescan(self, delay_ms=500):
         if self._rescan_id is not None:
@@ -537,12 +589,16 @@ class KbdBacklightBridge:
                 kind,
             )
             self._watches[fd] = (watch_id, path, kind)
+            if kind == "tablet_switch":
+                self._tablet_switches[fd] = self._read_tablet_switch_state(fd)
             attached.append(f"{os.path.basename(path)}({name})")
+        self.tablet_mode = any(self._tablet_switches.values())
         print(f"Attached inputs: {', '.join(attached) or 'none'}", flush=True)
 
     def _on_input_event(self, fd, condition, kind):
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
             entry = self._watches.pop(fd, None)
+            self._tablet_switches.pop(fd, None)
             try:
                 os.close(fd)
             except OSError:
@@ -560,6 +616,7 @@ class KbdBacklightBridge:
                 break
             except OSError:
                 self._watches.pop(fd, None)
+                self._tablet_switches.pop(fd, None)
                 try:
                     os.close(fd)
                 except OSError:
@@ -576,7 +633,13 @@ class KbdBacklightBridge:
                 _sec, _usec, ev_type, _code, _val = INPUT_EVENT_STRUCT.unpack_from(
                     data, offset
                 )
-                if kind == "kbd" and ev_type == EV_KEY:
+                if kind == "tablet_switch":
+                    if ev_type == EV_SW and _code == SW_TABLET_MODE:
+                        self._tablet_switches[fd] = bool(_val)
+                        new_mode = any(self._tablet_switches.values())
+                        if new_mode != self.tablet_mode:
+                            self._on_tablet_mode_changed(new_mode)
+                elif kind == "kbd" and ev_type == EV_KEY:
                     active = True
                 elif (
                     kind == "touchpad"
@@ -648,7 +711,7 @@ class KbdBacklightBridge:
         if self.brightness > 0:
             self._last_activity = time.monotonic()
             self.idle_off = False
-        if self.native_ec and not self.lid_closed:
+        if self.native_ec and not self.lid_closed and not self.tablet_mode:
             self._cancel_fade()
             duty = self._brightness_to_duty()
             self.current_duty = duty
@@ -662,9 +725,10 @@ class KbdBacklightBridge:
         was_idle = self.idle_off
         self.refresh_from_upower()
         self.probe_native_ec()
+        self._refresh_tablet_mode()
         self._last_activity = time.monotonic()
         self.idle_off = False
-        if self.native_ec and not self.lid_closed and not was_idle:
+        if self.native_ec and not self.lid_closed and not self.tablet_mode and not was_idle:
             duty = self._brightness_to_duty()
             self.current_duty = duty
             self.target_duty = duty
@@ -697,7 +761,7 @@ class KbdBacklightBridge:
                 need_apply = True
             else:
                 self._last_activity = time.monotonic()
-                if self.native_ec and not self.idle_off:
+                if self.native_ec and not self.tablet_mode and not self.idle_off:
                     duty = self._brightness_to_duty()
                     self.current_duty = duty
                     self.target_duty = duty
@@ -719,8 +783,9 @@ class KbdBacklightBridge:
     def _on_upower_ready(self):
         self.refresh_from_upower()
         self.probe_native_ec()
+        self._refresh_tablet_mode()
         self._last_activity = time.monotonic()
-        if self.native_ec and not self.lid_closed and not self.idle_off:
+        if self.native_ec and not self.lid_closed and not self.tablet_mode and not self.idle_off:
             duty = self._brightness_to_duty()
             self.current_duty = duty
             self.target_duty = duty
@@ -741,7 +806,12 @@ class KbdBacklightBridge:
     def _quit(self):
         self._cancel_fade()
         self._cancel_timer()
-        if self.idle_off and not self.lid_closed and self.brightness > 0:
+        if (
+            self.idle_off
+            and not self.lid_closed
+            and not self.tablet_mode
+            and self.brightness > 0
+        ):
             self._write_ec_duty(self._brightness_to_duty())
         self._close_all_inputs()
         self._close_ec()
@@ -797,7 +867,7 @@ class KbdBacklightBridge:
         self.probe_native_ec()
         self._setup_monitors()
         self.rescan_inputs()
-        if self.native_ec and not self.lid_closed:
+        if self.native_ec and not self.lid_closed and not self.tablet_mode:
             duty = self._brightness_to_duty()
             self.current_duty = duty
             self.target_duty = duty
